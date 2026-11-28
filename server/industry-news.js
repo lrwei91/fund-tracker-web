@@ -103,13 +103,27 @@ class IndustryNews {
     fs.renameSync(tmp, file);
   }
 
+  // 缓存按文件 mtime 失效：外部生成器（如 Muse 侧 gen-external.js）直接落盘新版时，
+  // 运行中的服务下一次读取即自动重载，不必重启。
+  _mtime(name) {
+    try { return fs.statSync(this._file(name)).mtimeMs; } catch { return 0; }
+  }
+
   items() {
-    if (!this.itemsCache) this.itemsCache = this._readJson('items.json');
+    const mt = this._mtime('items.json');
+    if (!this.itemsCache || mt !== this._itemsMtime) {
+      this.itemsCache = this._readJson('items.json');
+      this._itemsMtime = mt;
+    }
     return this.itemsCache;
   }
 
   digest() {
-    if (!this.digestCache) this.digestCache = this._readJson('digest.json');
+    const mt = this._mtime('digest.json');
+    if (!this.digestCache || mt !== this._digestMtime) {
+      this.digestCache = this._readJson('digest.json');
+      this._digestMtime = mt;
+    }
     return this.digestCache;
   }
 
@@ -255,6 +269,9 @@ class IndustryNews {
 
   async _autoRun() {
     try { await this.refreshItems(); } catch (e) { console.warn('[industry-news] 自动抓取失败：', e.message); }
+    // 提炼默认改由外部（Muse）生成并落盘（server/gen-external.js），服务端不再自动调用
+    // 配置的模型服务；如需恢复服务端自动提炼，设环境变量 STOCKWEB_AI_AUTO=1 后重启。
+    if (process.env.STOCKWEB_AI_AUTO !== '1') return;
     try {
       const digest = await this.generateDigest({ automatic: true });
       if (digest) console.log(`[industry-news] 今日要点已生成 ${digest.generatedAt}`);

@@ -385,6 +385,10 @@ class MarketReview {
     const rec = this.archive.getDay(today);
     if (!rec || rec.complete !== true) return;
     if (this.report(today)) return;
+    // AI 复盘默认改由外部（Muse）生成并落盘（server/gen-external.js），服务端不再自动调用
+    // 配置的模型服务；如需恢复服务端自动复盘，设环境变量 STOCKWEB_AI_AUTO=1 后重启。
+    // 注：settle() 明日验证对账不受此开关影响，照常运行。
+    if (process.env.STOCKWEB_AI_AUTO !== '1') return;
     const state = this._readJson(this._file('auto-state.json')) || {};
     const attempts = state.date === today ? Number(state.attempts) || 0 : 0;
     const lastAt = state.date === today ? Date.parse(state.lastAt || 0) : 0;
