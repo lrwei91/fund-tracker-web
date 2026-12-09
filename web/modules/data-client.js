@@ -31,14 +31,10 @@
         return Object.fromEntries(entries);
     }
 
-    function stableKey(path, params, cacheMode) {
-        var query = new URLSearchParams(normalizeParams(params));
-        var key = path + '?' + Array.from(query.entries()).sort(function (a, b) {
-            return a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]);
-        }).map(function (entry) { return entry[0] + '=' + entry[1]; }).join('&');
-        // 缓存模式参与去重键：手动强刷（bypass_fresh）不复用在途的普通请求，
-        // 否则「点了刷新」拿到的仍是刷新前的数据。上游侧由 gateway 在途合并兜底。
-        return cacheMode ? key + '#' + cacheMode : key;
+    function queryKey(path, query, cacheMode) {
+        return JSON.stringify([path, Object.entries(query).sort(function (a, b) {
+            return a[0].localeCompare(b[0]);
+        }), cacheMode || '']);
     }
 
     function normalizeFailure(path, data) {
@@ -57,12 +53,13 @@
     var FETCH_TIMEOUT_MS = 30000;
     function fetchData(path, params, options) {
         var cacheMode = options && options.cacheMode ? String(options.cacheMode) : '';
-        var key = stableKey(path, params, cacheMode);
+        var query = normalizeParams(params);
+        var key = queryKey(path, query, cacheMode);
         if (inflight[key]) return inflight[key];
         var work = Promise.resolve().then(function () {
             var payload = {
                 path: path,
-                query: normalizeParams(params),
+                query: query,
             };
             if (options && options.cacheMode) payload.options = {
                 cacheMode: options.cacheMode,
@@ -74,7 +71,7 @@
             var timer = controller ? setTimeout(function () {
                 controller.abort();
             }, FETCH_TIMEOUT_MS) : null;
-            return fetch('/api/fetch', {
+            return window.shell.accountFetch('/api/fetch', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -116,7 +113,7 @@
         AppDataError: AppDataError,
         fetch: fetchResponse,
         fetchData: fetchData,
-        key: stableKey,
+        key: function (path, params, cacheMode) { return queryKey(path, normalizeParams(params), cacheMode); },
         normalizeFailure: normalizeFailure,
     };
 })();

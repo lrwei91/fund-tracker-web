@@ -11,7 +11,7 @@ const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
 const USERNAME_RE = /^[A-Za-z0-9_.-]{1,32}$/;
 const DEFAULT_USER = 'lrwei91';
 
-function validUsername(name) { return typeof name === 'string' && USERNAME_RE.test(name); }
+function validUsername(name) { return typeof name === 'string' && USERNAME_RE.test(name) && name !== '.' && name !== '..'; }
 
 class Auth {
   constructor(filePath) {
@@ -26,13 +26,15 @@ class Auth {
           this.state.sessions = (raw.sessions && typeof raw.sessions === 'object') ? raw.sessions : {};
           // 旧会话无 username 字段的一律失效
           for (const [t, s] of Object.entries(this.state.sessions)) {
-            if (!s || !validUsername(s.username) || !this.state.users[s.username]) delete this.state.sessions[t];
+            if (!s || !validUsername(s.username) || !this.hasUser(s.username)) delete this.state.sessions[t];
           }
         } else if (raw.passwordHash) {
           migrated = true; // 旧单密码格式 → 迁移为用户名制
         }
       }
-    } catch { /* 未开通任何用户 */ }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('用户配置读取失败，原文件已保留', { cause: error });
+    }
     if (!Object.keys(this.state.users).length) {
       this.state.users[DEFAULT_USER] = { createdAt: new Date().toISOString() };
       migrated = true;
@@ -47,20 +49,20 @@ class Auth {
     try { fs.chmodSync(this.filePath, 0o600); } catch { /* ignore */ }
   }
   isSetup() { return Object.keys(this.state.users).length > 0; }
-  hasUser(username) { return !!this.state.users[username]; }
-  usernames() { return Object.keys(this.state.users); }
+  hasUser(username) { return validUsername(username) && Object.hasOwn(this.state.users, username); }
+  usernames() { return Object.keys(this.state.users).filter(validUsername); }
   addUser(username) {
     const name = String(username || '').trim();
     if (!validUsername(name)) throw new Error('用户名仅允许字母、数字、下划线、短横线和点，1–32 位');
-    if (this.state.users[name]) return name;
-    this.state.users[name] = { createdAt: new Date().toISOString() };
+    if (this.hasUser(name)) return name;
+    this.state.users = { ...this.state.users, [name]: { createdAt: new Date().toISOString() } };
     this._persist();
     return name;
   }
   login(username) {
     const name = String(username || '').trim();
     if (!validUsername(name)) throw new Error('用户名格式不正确');
-    if (!this.state.users[name]) throw new Error('该用户名尚未开通，请确认输入');
+    if (!this.hasUser(name)) throw new Error('该用户名尚未开通，请确认输入');
     return this._createSession(name);
   }
   _createSession(username) {
@@ -75,7 +77,7 @@ class Auth {
   sessionUser(token) {
     if (!token) return null;
     const s = this.state.sessions[token];
-    if (!s || s.expiresAt <= Date.now() || !this.state.users[s.username]) return null;
+    if (!s || s.expiresAt <= Date.now() || !this.hasUser(s.username)) return null;
     return s.username;
   }
   check(token) { return this.sessionUser(token) !== null; }

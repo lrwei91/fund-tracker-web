@@ -19,6 +19,7 @@ class MarketArchive {
     this.internals = internals || null;
     this.timer = null;
     this.busy = false;
+    this.dayInfo = new Map();
   }
 
   _file(date) { return path.join(this.dir, `${date}.json`); }
@@ -63,6 +64,22 @@ class MarketArchive {
 
   // 供复盘层读取存档（只读）。
   getDay(date) { return this._readDay(date); }
+
+  // 列表、回补巡检和历史分位只读摘要。每次验证文件身份，兼容外部原子替换。
+  getDayInfo(date) {
+    const file = this._file(date);
+    let stat;
+    try { stat = fs.statSync(file); } catch { this.dayInfo.delete(date); return null; }
+    const stamp = [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+    const cached = this.dayInfo.get(date);
+    if (cached && cached.stamp === stamp) return cached.info;
+    const rec = this._readDay(date);
+    if (!rec) return null;
+    const info = { date, complete: rec.complete === true, missing: rec.missing || [], capturedAt: rec.capturedAt, summary: rec.summary || null };
+    if (this.dayInfo.size >= 2048) this.dayInfo.delete(this.dayInfo.keys().next().value);
+    this.dayInfo.set(date, { stamp, info });
+    return info;
+  }
 
   listDates() {
     let names = [];
@@ -118,7 +135,7 @@ class MarketArchive {
       if (date === today && now.minutes < CAPTURE_AFTER_MINUTES) continue;
       const attempt = state.attempts[date];
       if (attempt && attempt.gaveUp) continue;
-      const existing = this._readDay(date);
+      const existing = this.getDayInfo(date);
       if (!existing || existing.complete !== true) due.push(date);
     }
     return due;
@@ -166,12 +183,8 @@ class MarketArchive {
     if (action === 'list') {
       const days = Math.min(Math.max(Number(query.days) || 30, 1), 120);
       const dates = this.listDates().slice(-days).reverse();
-      const items = dates.map((date) => {
-        const rec = this._readDay(date);
-        return rec
-          ? { date, complete: rec.complete === true, missing: rec.missing || [], capturedAt: rec.capturedAt, summary: rec.summary || null }
-          : { date, complete: false, missing: [], capturedAt: null, summary: null };
-      });
+      const items = dates.map((date) => this.getDayInfo(date) ||
+        { date, complete: false, missing: [], capturedAt: null, summary: null });
       return { success: true, data: { count: items.length, items } };
     }
     if (action === 'day') {

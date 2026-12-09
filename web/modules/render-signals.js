@@ -472,12 +472,13 @@
 
         var cached = cache.readJson(OPPORTUNITY_RADAR_CACHE_KEY, null);
         var todayKey = utils.getShanghaiDateKey();
-        if (!force && cached && cached.date === todayKey && cached.data
-            && Date.now() - (cached.updatedAt || 0) < OPPORTUNITY_RADAR_TTL_MS) {
+        var hasCache = !!(cached && cached.data && Array.isArray(cached.data.items));
+        if (hasCache && cached.date === todayKey) {
             renderOpportunityRadar(cached.data, false);
-            return;
-        }
-        if (!cached || !cached.data || !Array.isArray(cached.data.items)) {
+            if (!force && !cached.data.meta?.stale && Date.now() - (cached.updatedAt || 0) < OPPORTUNITY_RADAR_TTL_MS) return;
+            if (timeEl) timeEl.textContent += ' · 正在更新';
+        } else {
+            if (timeEl) timeEl.textContent = '正在更新';
             container.innerHTML = uiState.render('loading', {
                 title: '正在扫描机会',
                 detail: '候选信号返回后会在这里更新。',
@@ -502,9 +503,9 @@
             }
         } catch (e) {
             console.error('机会雷达获取失败：', e);
-            if (cached && cached.data && Array.isArray(cached.data.items)) {
+            if (hasCache) {
                 renderOpportunityRadar(cached.data, false);
-                if (timeEl) timeEl.textContent = '缓存';
+                if (timeEl) timeEl.textContent += ' · 更新失败';
                 return;
             }
             renderOpportunityRadarError();
@@ -520,7 +521,10 @@
             var prefix = dataStatus.label(data.meta, data.meta && data.meta.degraded ? '部分数据源不可用' : '更新');
             timeEl.textContent = prefix + ' · ' + utils.formatShanghaiTime(data.generatedAt || new Date().toISOString());
         } else if (timeEl && !fresh) {
-            timeEl.textContent = '缓存数据';
+            var stamp = new Date(data.generatedAt);
+            var display = data.generatedAt && Number.isFinite(stamp.getTime())
+                ? stamp.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
+            timeEl.textContent = display ? '缓存 · ' + display : '缓存数据';
         }
         if (!items.length) {
             container.innerHTML = uiState.render('empty', {

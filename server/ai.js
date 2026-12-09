@@ -117,7 +117,7 @@ class AiService {
       messages: [{ role: 'system', content: prompt }, { role: 'user', content: JSON.stringify(facts) }],
     });
     if (Buffer.byteLength(body, 'utf8') > 240000) throw new Error('研究资料超出限制，未调用模型');
-    const host = new URL(options.baseUrl).host;
+    const host = new URL(options.baseUrl).hostname;
     let res;
     try {
       res = await this.gateway.request({
@@ -204,7 +204,7 @@ class AiService {
       }
       const facts = { code, name: data.name, quote: data.quote, technical: data.technical, fund: data.fund, news: data.news, risk: data.risk, financial: data.financial, quant: data.quant };
       const factsStr = JSON.stringify(facts);
-      const cacheKey = `${options.baseUrl}:${options.model}:${md5hex(factsStr)}`;
+      const cacheKey = JSON.stringify([username || this.systemUsername, options.baseUrl, options.model, md5hex(factsStr)]);
       const hit = this.cache.get(cacheKey);
       if (hit && Date.now() - hit.at < 15 * 60 * 1000) {
         const cloned = JSON.parse(JSON.stringify(hit.data));
@@ -229,7 +229,8 @@ class AiService {
           return rows.slice(0, 60);
         });
       } catch { return { success: false, message: '研究已生成但未保存：本地配置写入失败，请重试', errorCode: 'upstream_error', retryable: true }; }
-      if (this.cache.size >= 32) this.cache.clear();
+      this.cache.delete(cacheKey);
+      if (this.cache.size >= 32) this.cache.delete(this.cache.keys().next().value);
       this.cache.set(cacheKey, { at: Date.now(), data: result });
       return { success: true, data: result, meta: snapshot.meta };
     } finally { release(); }

@@ -2,17 +2,59 @@
 (function () {
     'use strict';
 
+    var context = window.FundAccountContext;
+    var owner = context && context.username;
+    if (context === null) location.replace('/login.html');
+    var prefix = owner ? 'ft:account:' + encodeURIComponent(owner) + ':' : null;
+    var sessionSignal = 'ft:session-change';
+    var leaving = false;
+    function leavePage() {
+        if (leaving) return;
+        leaving = true;
+        document.documentElement.hidden = true;
+        location.replace('/');
+    }
+    function scopedKey(key) {
+        if (!prefix) throw new Error('账户尚未确认');
+        return prefix + String(key);
+    }
+    var accountStorage = {
+        getItem: function (key) { return window.localStorage.getItem(scopedKey(key)); },
+        setItem: function (key, value) { window.localStorage.setItem(scopedKey(key), value); },
+        removeItem: function (key) { window.localStorage.removeItem(scopedKey(key)); },
+        keyFor: scopedKey,
+    };
+    function accountFetch(url, init) {
+        if (!owner || leaving) return Promise.reject(new Error('账户尚未确认'));
+        init = init || {};
+        return fetch(url, Object.assign({}, init, {
+            headers: Object.assign({}, init.headers, { 'x-ft-account': context.binding }),
+        })).then(function (response) {
+            if (response.status === 401 || response.status === 409) {
+                leavePage();
+                throw new Error('账户已变更');
+            }
+            return response;
+        });
+    }
+    window.addEventListener('storage', function (event) {
+        if (event.key === sessionSignal) leavePage();
+    });
+    window.addEventListener('pagehide', function (event) { if (event.persisted) document.documentElement.hidden = true; });
+    window.addEventListener('pageshow', function (event) { if (event.persisted) leavePage(); });
+    document.addEventListener('visibilitychange', function () {
+        if (document.hidden || leaving) return;
+        fetch('/api/auth/status').then(function (r) { return r.json(); }).then(function (status) {
+            if (!owner || status.username !== owner) leavePage();
+        }).catch(function () {});
+    });
+
     function httpJson(method, url, body) {
-        return fetch(url, {
+        return accountFetch(url, {
             method: method,
             headers: body != null ? { 'content-type': 'application/json' } : {},
             body: body != null ? JSON.stringify(body) : undefined,
         }).then(function (res) {
-            if (res.status === 401) {
-                // 会话失效：回登录页
-                if (location.pathname !== '/login.html') location.href = '/';
-                throw new Error('未登录');
-            }
             return res.json().catch(function () { return {}; }).then(function (data) {
                 if (!res.ok) throw new Error((data && data.message) || ('请求失败 ' + res.status));
                 return data;
@@ -75,7 +117,7 @@
     }
     function ensureSse() {
         if (es) return;
-        try { es = new EventSource('/api/events'); } catch (e) { scheduleSseRetry(); return; }
+        try { es = new EventSource('/api/events?account=' + encodeURIComponent(context.binding)); } catch (e) { scheduleSseRetry(); return; }
         es.onopen = function () {
             sseRetryDelay = 5000;
             setSseStatus(true);
@@ -119,7 +161,24 @@
         };
     }
 
+    async function switchUser(button) {
+        button.disabled = true;
+        try {
+            if (window.AppStorage) await window.AppStorage.flush();
+            const response = await accountFetch('/api/auth/logout', { method: 'POST' });
+            if (!response.ok) throw new Error('退出失败，请重试');
+            try { localStorage.setItem(sessionSignal, String(Date.now())); } catch (_) {}
+            leavePage();
+        } catch (error) {
+            button.disabled = false;
+            if (!leaving) window.alert('账户切换未完成：' + error.message);
+        }
+    }
+
     window.shell = {
+        switchUser: switchUser,
+        accountStorage: accountStorage,
+        accountFetch: accountFetch,
         showStockAlert: function (alert) {
             // 网页版：尝试系统通知，随后返回 ok:false 让前端走站内 toast 兜底（保证不漏提醒）
             try {
@@ -152,20 +211,14 @@
     function initUserChip() {
         var btn = document.getElementById('user-chip');
         if (!btn) return;
-        fetch('/api/auth/status').then(function (res) { return res.json(); }).then(function (status) {
-            if (!status || !status.authed || !status.username) return;
-            var name = document.getElementById('user-chip-name');
-            var avatar = document.getElementById('user-chip-avatar');
-            if (name) name.textContent = status.username;
-            if (avatar) avatar.textContent = status.username.charAt(0) || '?';
-            btn.title = '当前用户 ' + status.username + '，点击退出并切换用户';
-            btn.hidden = false;
-            btn.addEventListener('click', function () {
-                btn.disabled = true;
-                fetch('/api/auth/logout', { method: 'POST' }).then(function () { location.href = '/'; })
-                    .catch(function () { location.href = '/'; });
-            });
-        }).catch(function () { /* ignore */ });
+        if (!owner) return;
+        var name = document.getElementById('user-chip-name');
+        var avatar = document.getElementById('user-chip-avatar');
+        if (name) name.textContent = owner;
+        if (avatar) avatar.textContent = owner.charAt(0) || '?';
+        btn.title = '当前用户 ' + owner + '，点击退出并切换用户';
+        btn.hidden = false;
+        btn.addEventListener('click', function () { switchUser(btn); });
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initUserChip);
     else initUserChip();

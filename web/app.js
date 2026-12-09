@@ -581,6 +581,20 @@
                 window.AppState.restorePersistentState();
             }
             bootstrapApp();
+        }, function () {
+            var message = document.createElement('p');
+            message.setAttribute('role', 'alert');
+            message.textContent = '当前账户配置加载失败，请刷新页面重试。';
+            var retry = document.createElement('button');
+            retry.textContent = '重新加载';
+            retry.addEventListener('click', function () { location.reload(); });
+            document.body.replaceChildren(message, retry);
+            if (window.FundAccountContext) {
+                var switcher = document.createElement('button');
+                switcher.textContent = '切换账户';
+                switcher.addEventListener('click', function () { window.shell.switchUser(switcher); });
+                document.body.appendChild(switcher);
+            }
         });
     });
 })();

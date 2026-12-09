@@ -3,11 +3,12 @@
     var schema = window.AppConfigSchema || { keys: [] };
     var durable = new Set(schema.keys || []);
     var nativeOwned = new Set(schema.nativeOwnedKeys || []);
+    var hydrated = false;
     var pending = {};
     var flushTimer = null;
     var flushPromise = null;
     var status = { state: 'idle', pending: 0, error: null };
-    var nativeStorage = window.localStorage;
+    var nativeStorage = window.shell.accountStorage;
 
     function emitStatus(nextState, error) {
         status = {
@@ -20,13 +21,18 @@
         }));
     }
 
-    function getItem(key) { return nativeStorage.getItem(String(key)); }
+    function getItem(key) {
+        if (!hydrated && durable.has(String(key))) return null;
+        return nativeStorage.getItem(String(key));
+    }
     function setItem(key, value) {
+        if (!hydrated && durable.has(String(key))) throw new Error('当前账户配置尚未就绪');
         var normalized = String(value);
         nativeStorage.setItem(String(key), normalized);
         if (durable.has(String(key)) && !nativeOwned.has(String(key))) schedulePatch(String(key), normalized);
     }
     function removeItem(key) {
+        if (!hydrated && durable.has(String(key))) throw new Error('当前账户配置尚未就绪');
         nativeStorage.removeItem(String(key));
         if (durable.has(String(key)) && !nativeOwned.has(String(key))) schedulePatch(String(key), null);
     }
@@ -41,7 +47,7 @@
     function flush() {
         if (flushTimer) clearTimeout(flushTimer);
         flushTimer = null;
-        if (flushPromise) return flushPromise;
+        if (flushPromise) return flushPromise.then(flush);
         var payload = pending;
         if (!Object.keys(payload).length) return Promise.resolve();
         pending = {};
@@ -50,11 +56,9 @@
             return Promise.resolve();
         }
         emitStatus('saving');
-        var succeeded = false;
         flushPromise = Promise.resolve().then(function () {
             return window.shell.configStorage.patch(payload);
         }).then(function () {
-            succeeded = true;
             emitStatus(Object.keys(pending).length ? 'unsaved' : 'saved');
         }).catch(function (error) {
             Object.keys(payload).forEach(function (key) {
@@ -65,41 +69,30 @@
             throw error;
         }).finally(function () {
             flushPromise = null;
-            if (succeeded && Object.keys(pending).length && !flushTimer) {
-                flushTimer = setTimeout(function () { flush().catch(function () {}); }, 150);
-            }
         });
-        return flushPromise;
+        return flushPromise.then(function () { if (Object.keys(pending).length) return flush(); });
     }
     function hydrate() {
-        if (!window.shell || !window.shell.configStorage || typeof window.shell.configStorage.load !== 'function') {
-            return Promise.resolve();
-        }
         return window.shell.configStorage.load().then(function (snapshot) {
-            if (snapshot && snapshot.configError) {
-                emitStatus('error', snapshot.configError.message || snapshot.configError);
+            // 仅从已验证会话的服务端快照恢复。无归属旧键保留在原位，不自动认领。
+            if (!snapshot || snapshot.configError || !snapshot.data || typeof snapshot.data !== 'object' || Array.isArray(snapshot.data)) {
+                throw new Error('无法读取当前账户配置');
             }
-            var data = snapshot && snapshot.data ? snapshot.data : {};
-            Object.keys(data).forEach(function (key) {
-                if (durable.has(key) && data[key] !== null) nativeStorage.setItem(key, String(data[key]));
-            });
-            var migration = {};
+            var data = snapshot.data;
             durable.forEach(function (key) {
-                if (!nativeOwned.has(key) && !Object.prototype.hasOwnProperty.call(data, key) && nativeStorage.getItem(key) !== null) {
-                    migration[key] = nativeStorage.getItem(key);
-                }
+                if (Object.prototype.hasOwnProperty.call(data, key) && data[key] != null) {
+                    nativeStorage.setItem(key, String(data[key]));
+                } else nativeStorage.removeItem(key);
             });
-            if (Object.keys(migration).length) {
-                Object.keys(migration).forEach(function (key) { pending[key] = migration[key]; });
-                return flush().catch(function () {});
-            }
+            hydrated = true;
         }).catch(function (error) {
             emitStatus('error', error && error.message ? error.message : String(error));
-            console.warn('[fund-tracker] config load failed', error && error.message ? error.message : error);
+            throw error;
         });
     }
 
     function commit(changes) {
+        if (!hydrated) return Promise.reject(new Error('当前账户配置尚未就绪'));
         var payload = Object.assign({}, changes || {});
         var apply = function () {
             Object.keys(payload).forEach(function (key) {
@@ -129,5 +122,5 @@
     window.AppStorage = { commit: commit, flush: flush, getStatus: function () { return Object.assign({}, status); }, getConfigPath: function () {
         return window.shell && typeof window.shell.getConfigPath === 'function' ? window.shell.getConfigPath() : Promise.resolve(null);
     }, getItem: getItem, hydrate: hydrate, removeItem: removeItem, setItem: setItem };
-    window.addEventListener('beforeunload', function () { flush(); });
+    window.addEventListener('beforeunload', function () { flush().catch(function () {}); });
 })();

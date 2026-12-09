@@ -21,7 +21,7 @@
 // 已实现策略（规格 §21）：host 白名单 28 个；provider 信号量 东财1/腾讯4/DeepQ2/其他3；
 // 东财同 host 请求起点间隔 ≥1000+随机0–300ms；东财无 body 请求重试共 3 次（仅 429/5xx/网络错，
 // 退避 300ms×2^n+随机0–100ms）；东财按 host 熔断（403 直接记 3 次，失败 ≥3 熔断 300s，半开单探测）；
-// raw 缓存 key=method:url:body、上限 256 条/8MiB；在途请求合并；响应体上限 4MiB；固定 UA + 默认 Referer。
+// raw 缓存按方法/URL/body/请求头/放行策略隔离、上限 256 条/8MiB；在途请求合并；响应体上限 4MiB；固定 UA + 默认 Referer。
 // 与 Rust 的已知差异：重定向跟随用 fetch 默认策略，未逐跳复检白名单（allowHost 请求不跟随，与凭据 client 一致）。
 
 const BROWSER_USER_AGENT =
@@ -115,15 +115,13 @@ class Semaphore {
     this.queue = [];
   }
   async acquire() {
-    if (this.active >= this.limit) {
-      await new Promise((resolve) => this.queue.push(resolve));
-    }
-    this.active += 1;
+    if (this.active < this.limit) { this.active += 1; return; }
+    await new Promise((resolve) => this.queue.push(resolve));
   }
   release() {
-    this.active -= 1;
     const next = this.queue.shift();
     if (next) next();
+    else this.active -= 1;
   }
 }
 
@@ -200,7 +198,7 @@ function createGateway(options) {
   function circuitState(host) {
     let state = circuits.get(host);
     if (!state) {
-      state = { failures: 0, until: null, lastStarted: null, halfOpenProbe: false };
+      state = { slot: new Semaphore(1), failures: 0, until: null, lastStarted: null, halfOpenProbe: false };
       circuits.set(host, state);
     }
     return state;
@@ -285,11 +283,15 @@ function createGateway(options) {
       }
       return { status, bytes: Buffer.alloc(0), tooBig: true };
     }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > MAX_RESPONSE_BYTES) {
-      return { status, bytes: buffer, tooBig: true };
+    const chunks = [];
+    let length = 0;
+    // content-length 可能缺失或只描述压缩体积，按实际解码字节限制读取。
+    for await (const chunk of response.body || []) {
+      length += chunk.length;
+      if (length > MAX_RESPONSE_BYTES) return { status, bytes: null, tooBig: true };
+      chunks.push(chunk);
     }
-    return { status, bytes: buffer };
+    return { status, bytes: Buffer.concat(chunks, length) };
   }
 
   function wrapTransportError(error) {
@@ -303,16 +305,16 @@ function createGateway(options) {
   }
 
   async function perform(spec, key) {
-    const host = validateUpstreamUrl(spec.url, spec.allowHost);
+    const host = spec.host;
     const provider = providerOf(host, spec);
     const semaphore = semaphores[provider];
     const ttl = spec.cacheTtl != null ? spec.cacheTtl : spec.em ? 10 : 5;
-    await semaphore.acquire();
+    // 同 host 的请求排队等待间隔；等待和退避期间让其他 host 使用供应商的网络槽。
+    const circuit = provider === 'eastmoney' ? circuitState(host) : null;
+    if (circuit) await circuit.slot.acquire();
     try {
       const sharedCircuit = provider === 'eastmoney' && !spec.independentCircuit;
-      let circuit = null;
-      if (provider === 'eastmoney') {
-        circuit = circuitState(host);
+      if (circuit) {
         const now = Date.now();
         if (sharedCircuit && circuit.until !== null && circuit.until > now) {
           throw new GatewayError('eastmoney 数据源熔断中');
@@ -328,13 +330,17 @@ function createGateway(options) {
           const wait = target - (Date.now() - circuit.lastStarted);
           if (wait > 0) await sleep(wait);
         }
-        circuit.lastStarted = Date.now();
       }
       const attempts = provider === 'eastmoney' && spec.body == null ? 3 : 1;
       let last = new GatewayError('请求失败');
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
-          const result = await fetchOnce(spec);
+          await semaphore.acquire();
+          let result;
+          try {
+            if (circuit) circuit.lastStarted = Date.now();
+            result = await fetchOnce(spec);
+          } finally { semaphore.release(); }
           if (result.status >= 200 && result.status < 300) {
             if (result.tooBig) {
               last = new GatewayError('响应体超过大小限制');
@@ -372,7 +378,7 @@ function createGateway(options) {
       }
       throw last;
     } finally {
-      semaphore.release();
+      if (circuit) circuit.slot.release();
     }
   }
 
@@ -403,9 +409,12 @@ function createGateway(options) {
     const method = String(
       spec.method || (spec.body != null ? 'POST' : 'GET'),
     ).toUpperCase();
-    const normalized = { ...spec, method };
-    const key = `${method}:${spec.url}:${spec.body != null ? spec.body : ''}`;
-    const buffer = await bytes(normalized, key);
+    const host = validateUpstreamUrl(spec.url, spec.allowHost);
+    const normalized = { ...spec, method, host };
+    const headers = Object.entries(spec.headers || {}).map(([name, value]) => [name.toLowerCase(), String(value)]).sort();
+    const buffer = headers.some(([name]) => name === 'authorization' || name === 'cookie')
+      ? await perform({ ...normalized, cacheTtl: 0 }, null)
+      : await bytes(normalized, JSON.stringify([method, spec.url, spec.body ?? null, headers, spec.allowHost || null]));
     const responseType = spec.responseType || 'json';
     if (responseType === 'gbk') {
       return { status: 200, data: GBK_DECODER.decode(buffer) };

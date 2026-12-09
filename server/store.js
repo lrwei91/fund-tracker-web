@@ -84,7 +84,7 @@ class ConfigStore {
   // patch(changes)：changes 键=数据键名；值：JSON 型传 JSON 文本字符串、字符串型传字符串、null=删除
   patch(changes) {
     if (this.loadError) throw new Error(CORRUPT_MSG);
-    const candidate = JSON.parse(JSON.stringify(this.doc));
+    const candidate = { ...this.doc, data: { ...this.doc.data } };
     for (const [key, raw] of Object.entries(changes || {})) {
       if (!KEYS.includes(key)) continue;
       if (NATIVE_OWNED.has(key)) continue;
@@ -108,8 +108,8 @@ class ConfigStore {
   updateData(key, update) {
     if (this.loadError) throw new Error(CORRUPT_MSG);
     if (!JSON_KEYS.has(key)) throw new Error('配置不可写，未覆盖原文件');
-    const candidate = JSON.parse(JSON.stringify(this.doc));
-    const old = candidate.data[key] === undefined ? null : candidate.data[key];
+    const candidate = { ...this.doc, data: { ...this.doc.data } };
+    const old = candidate.data[key] === undefined ? null : structuredClone(candidate.data[key]);
     const next = update(old);
     candidate.data[key] = next;
     candidate.updatedAt = new Date().toISOString();

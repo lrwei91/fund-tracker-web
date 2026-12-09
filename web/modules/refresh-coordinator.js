@@ -8,7 +8,6 @@
     var running = null;
     var cycleId = 0;
     var visible = document.visibilityState !== 'hidden';
-    var lastQuoteReceivedAt = 0;
     var started = false;
     var detailTail = Promise.resolve();
     var nextDue = { main: 0, signals: 0, news: 0, daily: 0 };
@@ -208,24 +207,30 @@
         var latest = null;
         var meta = {};
         var failed = false;
+        var degraded = false;
+        var stale = false;
         results.filter(function (item) { return item && item.type === 'quotes'; }).forEach(function (item) {
             if (item.error || !item.result || item.result.success === false) {
                 failed = true;
                 return;
+            }
+            if (item.result.meta && item.result.meta.stale) {
+                stale = true;
+                return; // 过期批次不参与持仓估值和实时告警，其余批次仍可更新。
             }
             if (item.result.data && typeof item.result.data === 'object') {
                 Object.assign(data, item.result.data);
             }
             latest = item.result;
             meta = Object.assign(meta, item.result.meta || {});
+            degraded = degraded || !!(item.result.meta && item.result.meta.degraded);
         });
         var combined = {
-            success: !failed || Object.keys(data).length > 0,
+            success: (!failed && !stale) || Object.keys(data).length > 0,
             data: data,
             time: latest && latest.time,
-            meta: Object.assign(meta, { degraded: failed || !!meta.degraded, stale: false }),
+            meta: Object.assign(meta, { degraded: failed || degraded || stale, stale: stale }),
         };
-        if (Object.keys(data).length > 0) lastQuoteReceivedAt = now();
         if (window.AppWatchlist && typeof window.AppWatchlist.applyWatchQuoteBatch === 'function') {
             window.AppWatchlist.applyWatchQuoteBatch(combined, context.watchCodes);
         }
@@ -268,7 +273,7 @@
 
     function schedule() {
         if (timer) clearTimeout(timer);
-        if (!started) return;
+        if (!started || !visible || !state.isAutoRefresh) return;
         var dueKeys = Object.keys(nextDue);
         var dueValues = dueKeys.map(function (key) { return nextDue[key] || now() + 60000; });
         var delay = Math.max(250, Math.min.apply(Math, dueValues) - now());

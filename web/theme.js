@@ -66,7 +66,7 @@
     function start(options) {
         options = options || {};
         if (cleanup) cleanup();
-        var storage = options.storage || (root && root.localStorage);
+        var storage = options.storage || (root && root.shell && root.FundAccountContext && root.shell.accountStorage);
         var windowObject = options.window || root;
         var mediaObject = options.media || media;
         currentMode = readMode(storage);
@@ -80,7 +80,7 @@
         }
 
         function handleStorage(event) {
-            if (!event || event.key !== SETTINGS_KEY) return;
+            if (!storage || !event || event.key !== (storage.keyFor ? storage.keyFor(SETTINGS_KEY) : SETTINGS_KEY)) return;
             currentMode = normalizeMode(parseSettings(event.newValue).colorMode);
             apply(currentMode);
         }

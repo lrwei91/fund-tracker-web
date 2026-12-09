@@ -70,6 +70,8 @@ class IntradayService {
     this.getQuotes = getQuotes;
     this.timer = null;
     this.polling = false;
+    this.pendingEvents = null;
+    this.snapshotBusy = false;
     this.monitorDay = null;
     this.monitorCodesCache = [];
     this.priceWindow = new Map(); // code -> [{t, price}]
@@ -99,10 +101,12 @@ class IntradayService {
     if (this.timer) return;
     const tick = () => {
       this._poll().catch(() => {});
-      this._snapshotTick().catch(() => {});
+      if (!this.snapshotBusy) {
+        this.snapshotBusy = true;
+        this._snapshotTick().catch(() => {}).finally(() => { this.snapshotBusy = false; });
+      }
       this._liveTick().catch(() => {});
     };
-    setTimeout(tick, 30000);
     this.timer = setInterval(tick, 30000);
     if (this.timer.unref) this.timer.unref();
   }
@@ -270,20 +274,24 @@ class IntradayService {
     };
   }
 
-  _pushEvent(date, ev) {
+  _pushEvent(batch, ev) {
     const key = `${ev.code}|${ev.type}`;
     const last = this.lastEventAt.get(key) || 0;
     if (ev.t - last < EVENT_DEDUP_MS) return false;
-    this.lastEventAt.set(key, ev.t);
-    const events = this._loadEvents(date);
-    events.unshift(ev);
-    if (events.length > 200) events.length = 200;
-    this._writeJson(this._eventsFile(date), { date, updatedAt: new Date(ev.t).toISOString(), events });
+    batch.push(ev);
     return true;
+  }
+
+  _flushEvents() {
+    if (!this.pendingEvents) return;
+    const record = this.pendingEvents;
+    this._writeJson(this._eventsFile(record.date), record);
+    this.pendingEvents = null;
   }
 
   async _poll() {
     if (this.polling) return;
+    this._flushEvents();
     const now = cstNow();
     if (!isTradingSession(now)) return;
     const codes = this._monitorCodes();
@@ -293,6 +301,7 @@ class IntradayService {
       const quotes = await this._quotesFor(codes);
       const t = Date.now();
       const today = todayCst();
+      const batch = [];
       const timeText = `${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')}:${String(now.getUTCSeconds()).padStart(2, '0')}`;
       for (const code of codes) {
         const q = quotes[code];
@@ -317,10 +326,10 @@ class IntradayService {
           const was = this.atLimit.has(code);
           if (atLimit && !was) {
             this.atLimit.add(code);
-            this._pushEvent(today, { t, time: timeText, code, name, type: '封板', detail: `触及涨停价 ${limitPrice.toFixed(2)}`, pct });
+            this._pushEvent(batch, { t, time: timeText, code, name, type: '封板', detail: `触及涨停价 ${limitPrice.toFixed(2)}`, pct });
           } else if (!atLimit && was && price <= limitPrice * 0.99) {
             this.atLimit.delete(code);
-            this._pushEvent(today, { t, time: timeText, code, name, type: '开板', detail: `涨停打开，现价 ${price.toFixed(2)}`, pct });
+            this._pushEvent(batch, { t, time: timeText, code, name, type: '开板', detail: `涨停打开，现价 ${price.toFixed(2)}`, pct });
           } else if (!atLimit && was) {
             this.atLimit.delete(code);
           }
@@ -336,11 +345,18 @@ class IntradayService {
           const delta = ((price / ref.price) - 1) * 100;
           const windowMin = round((t - ref.t) / 60000, 1);
           if (delta >= SPIKE_PCT) {
-            this._pushEvent(today, { t, time: timeText, code, name, type: '急拉', detail: `${windowMin} 分钟 +${round(delta, 2)}%`, pct });
+            this._pushEvent(batch, { t, time: timeText, code, name, type: '急拉', detail: `${windowMin} 分钟 +${round(delta, 2)}%`, pct });
           } else if (delta <= -SPIKE_PCT) {
-            this._pushEvent(today, { t, time: timeText, code, name, type: '急跌', detail: `${windowMin} 分钟 ${round(delta, 2)}%`, pct });
+            this._pushEvent(batch, { t, time: timeText, code, name, type: '急跌', detail: `${windowMin} 分钟 ${round(delta, 2)}%`, pct });
           }
         }
+      }
+      if (batch.length) {
+        const events = batch.reverse().concat(this._loadEvents(today)).slice(0, 200);
+        this.pendingEvents = { date: today, updatedAt: new Date(t).toISOString(), events };
+        this.events = events;
+        for (const ev of batch) this.lastEventAt.set(`${ev.code}|${ev.type}`, ev.t);
+        this._flushEvents();
       }
       // 长期不活跃的窗口清理（收盘后自然失效，这里防内存增长）
       if (this.priceWindow.size > MAX_MONITOR * 2) {

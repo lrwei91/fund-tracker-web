@@ -433,14 +433,22 @@ function createDataRoutes(gw) {
       );
     }
     const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?ut=f057cbcbce2a86e2866ab8877db1d059&fltt=2&invt=2&fields=f14%2Cf3%2Cf12%2Cf2&secids=${urlEncode(secids)}`;
-    let lookup;
-    try {
-      lookup = await gwJson({ url, em: true });
-    } catch (error) {
-      return failApi('真实市场热度接口不可用', error);
-    }
     const names = new Map();
-    const diff = lookup && lookup.data ? lookup.data.diff : undefined;
+    let diff;
+    let quoteFallback = false;
+    try {
+      const lookup = await gwJson({ url, em: true });
+      diff = lookup?.data?.diff;
+    } catch (error) {
+      // 排名仍来自东财。仅补齐名称和行情，保留原始顺序、名次与变动值。
+      const codes = secids.split(',').map((id) => id.split('.')[1]);
+      const quotes = await stockEnv({ codes: codes.join(',') });
+      if (!quotes.success) return failApi('真实市场热度接口不可用', error);
+      quoteFallback = true;
+      for (const [code, quote] of Object.entries(quotes.data)) {
+        names.set(code, { f14: quote.name, f2: quote.priceValue, f3: quote.changePercent });
+      }
+    }
     if (diff !== undefined && diff !== null) {
       const rowsDiff = Array.isArray(diff) ? diff : typeof diff === 'object' ? Object.values(diff) : [];
       for (const x of rowsDiff) {
@@ -459,6 +467,10 @@ function createDataRoutes(gw) {
         pct: info ? numJson(field(info, 'f3')) : null,
         rankChg: field(it, 'hisRc'),
       };
+    });
+    if (quoteFallback) return okExtra({ source: 'em', items }, {
+      meta: { degraded: true, stale: false, fallbackReason: 'eastmoney-quote-unavailable',
+        sources: { ranking: { actual: 'eastmoney' }, quotes: { actual: 'tencent' } } },
     });
     return ok({ source: 'em', items });
   }
@@ -1501,7 +1513,7 @@ function createDataRoutes(gw) {
     return names;
   }
 
-  async function fundFlowEnv(query) {
+  async function fundFlowEnv(query, includeNames = true) {
     const codes = q(query, 'codes')
       .split(',')
       .map((c) => c.trim())
@@ -1509,7 +1521,7 @@ function createDataRoutes(gw) {
       .slice(0, 10);
     if (codes.length === 0) return fail('缺少股票代码', '');
     const days = intQ(query, 'days', 60, 5, 120);
-    const names = await flowNames(codes).catch(() => new Map());
+    const names = includeNames ? await flowNames(codes).catch(() => new Map()) : new Map();
     const items = [];
     const sourcesSeen = new Set();
     for (const code of codes) {
@@ -1690,10 +1702,11 @@ function createDataRoutes(gw) {
     }
     const asOf = nowIso();
     // 分时并行拉取：腾讯 -> 东财 -> 同日缓存，三层兜底。
+    const quoteParts = text.split(';');
     const results = await Promise.all(
       defs.map(async ([key, quoteCode, minuteCode, fallbackName, code6, emSecid]) => {
         let found = null;
-        for (const part of text.split(';')) {
+        for (const part of quoteParts) {
           if (!part.includes(quoteCode)) continue;
           const first = part.indexOf('"');
           const last = part.lastIndexOf('"');
@@ -3884,37 +3897,31 @@ function createDataRoutes(gw) {
     };
     pool.sort((a, b) => bucketOf(a) - bucketOf(b));
     pool = pool.slice(0, limit);
-    if (pool.length > 0) {
-      const codesJoined = pool.map((candidate) => candidate.code).join(',');
-      const [quotes, flows] = await Promise.all([
-        stockEnv({ codes: codesJoined }).catch(() => null),
-        fundFlowEnv({ codes: codesJoined, days: '60' }).catch(() => null),
-      ]);
-      if (quotes && quotes.success === true && quotes.data) {
-        for (const candidate of pool) {
-          const quote = quotes.data[candidate.code];
-          if (quote) {
-            if (typeof quote.name === 'string' && quote.name !== '') candidate.name = quote.name;
-            if (typeof quote.changePercent === 'number') candidate.pct = quote.changePercent;
-            if (typeof quote.priceValue === 'number') candidate.price = quote.priceValue;
-          }
-        }
+    const codesJoined = pool.map((candidate) => candidate.code).join(',');
+    // 候选确定后，行情、资金、个股 K 线和新闻互不依赖，仍由网关控制各源并发。
+    const [quotes, flows, details] = await Promise.all([
+      codesJoined ? stockEnv({ codes: codesJoined }).catch(() => null) : null,
+      codesJoined ? fundFlowEnv({ codes: codesJoined, days: '60' }, false).catch(() => null) : null,
+      Promise.all(pool.map(({ code }) => Promise.all([
+        stockKlineEnv({ code }),
+        stockNewsEnv({ code, limit: '4' }),
+      ]))),
+    ]);
+    const flowByCode = new Map();
+    if (flows?.success && Array.isArray(flows.data?.items)) {
+      for (const item of flows.data.items) {
+        if (item && typeof item.code === 'string') flowByCode.set(item.code, item);
       }
-      var flowByCode = new Map();
-      if (flows && flows.success === true && flows.data && Array.isArray(flows.data.items)) {
-        for (const item of flows.data.items) {
-          if (item && typeof item.code === 'string') flowByCode.set(item.code, item);
-        }
-      }
-    } else {
-      var flowByCode = new Map();
     }
-    const scored = await Promise.all(
-      pool.map(async (candidate) => {
-        const [kline, news] = await Promise.all([
-          stockKlineEnv({ code: candidate.code }),
-          stockNewsEnv({ code: candidate.code, limit: '4' }),
-        ]);
+    const scored = pool.map(
+      (candidate, index) => {
+        const [kline, news] = details[index];
+        const quote = quotes?.success && quotes.data?.[candidate.code];
+        if (quote) {
+          if (typeof quote.name === 'string' && quote.name !== '') candidate.name = quote.name;
+          if (typeof quote.changePercent === 'number') candidate.pct = quote.changePercent;
+          if (typeof quote.priceValue === 'number') candidate.price = quote.priceValue;
+        }
         const analysis =
           kline && kline.success === true && kline.data ? kline.data.analysis : null;
         const tech = analysis && typeof analysis.score === 'number' ? analysis.score : null;
@@ -4084,7 +4091,7 @@ function createDataRoutes(gw) {
               ? kline.data.latestDate
               : '',
         };
-      }),
+      },
     );
     scored.sort((a, b) => (b.score !== null ? b.score : -1) - (a.score !== null ? a.score : -1));
     const sourceStatus = {

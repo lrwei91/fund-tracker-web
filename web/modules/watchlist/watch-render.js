@@ -94,8 +94,8 @@
         if (window.AppWorkbench) window.AppWorkbench.renderSummary();
         var grid = document.getElementById('watchlist-grid');
         var updateTimeEl = document.getElementById('watchlist-update-time');
-        var codes = W.getWatchlist();
         var activeTab = W.getActiveWatchTab();
+        var codes = activeTab.codes;
         var showCost = W.isHoldingTab();
         if (codes.length === 0) {
             grid.innerHTML = uiState.render('empty', {
@@ -111,17 +111,11 @@
         // 新增、删除、列模式切换的行单独重建。避免每 5s 刷新周期整表 innerHTML
         // 重解析——悬停态、选中态、sparkline DOM 都能保留。
         var existing = {};
-        Array.prototype.forEach.call(grid.children, function (el) {
-            if (el.classList && el.classList.contains('watchlist-item')) {
-                var code = el.getAttribute('data-code');
-                // 防御性去重：同 code 出现多行时只保留第一行，其余立即移除
-                if (code && !existing[code]) existing[code] = el;
-                else if (code) el.remove();
-            }
-        });
-        Array.prototype.forEach.call(Array.prototype.slice.call(grid.children), function (el) {
-            var code = el.getAttribute && el.getAttribute('data-code');
-            if (!el.classList.contains('watchlist-item') || !code || codes.indexOf(code) === -1) el.remove();
+        var wanted = new Set(codes);
+        Array.from(grid.children).forEach(function (el) {
+            var code = el.getAttribute('data-code');
+            if (el.classList.contains('watchlist-item') && wanted.has(code) && !existing[code]) existing[code] = el;
+            else el.remove();
         });
         codes.forEach(function (code, index) {
             var prev = Object.prototype.hasOwnProperty.call(prevMap, code) ? prevMap[code] : undefined;
@@ -317,7 +311,7 @@
         var name = W.getDisplayStockName(code, rawName);
         var changePercent = fresh && data ? data.changePercent : null;
         var price = fresh && data ? data.price : '--';
-        var numericChange = Number(changePercent);
+        var numericChange = W.readFiniteNumber(changePercent);
         var cls = numericChange > 0 ? 'positive' : numericChange < 0 ? 'negative' : 'neutral';
         var pt = Number.isFinite(numericChange)
             ? (numericChange > 0 ? '+' + numericChange.toFixed(2) : numericChange.toFixed(2)) + '%'
@@ -336,7 +330,8 @@
             displayPrice: displayPrice,
             pctAttr: String(changePercent),
             fresh: fresh,
-            costHtml: showCost ? renderCostCell(code, priceValue) : '',
+            showCost: showCost,
+            costHtml: showCost ? costContents(code, priceValue) : '',
             sparkHtml: renderWatchSparklineCell(code, cls, fresh),
             sparkCls: 'watchlist-stock-sparkline ' + cls,
             tagsHtml: renderWatchWarningTags(code),
@@ -354,10 +349,12 @@
             '<div class="watchlist-stock-name">' + utils.escapeHtml(cells.name) + '</div>' +
             '<div class="watchlist-stock-code">' + utils.escapeHtml(code) + '</div>' + cells.tagsHtml + '</div>' +
             '<div class="' + cells.sparkCls + '" data-watch-spark="' + utils.escapeHtml(code) + '">' + cells.sparkHtml + '</div>' +
-            cells.costHtml +
+            (cells.showCost ? '<div class="watchlist-stock-cost">' + cells.costHtml + '</div>' : '') +
             '<div class="watchlist-stock-price ' + cells.cls + '">' + utils.escapeHtml(cells.displayPrice) + '</div>' +
             '<div class="watchlist-stock-change ' + cells.cls + '">' + utils.escapeHtml(cells.pt) + ' <span class="trend-arrow">' + utils.escapeHtml(cells.arrow) + '</span></div>' +
             '<button class="watchlist-remove-btn" data-code="' + utils.escapeHtml(code) + '" aria-label="删除 ' + utils.escapeHtml(code) + '">✕</button>';
+        row.__tagsSig = cells.tagsHtml;
+        row.querySelector('.watchlist-stock-sparkline').__svg = cells.sparkHtml;
         return row;
     }
 
@@ -378,9 +375,10 @@
             if (cells.tagsHtml) main.insertAdjacentHTML('beforeend', cells.tagsHtml);
         }
         if (spark.className !== cells.sparkCls) spark.className = cells.sparkCls;
-        var sparkSvg = spark.firstElementChild && spark.firstElementChild.nodeName === 'svg'
-            ? spark.firstElementChild.outerHTML : '';
-        if (cells.sparkHtml && sparkSvg !== cells.sparkHtml) spark.innerHTML = cells.sparkHtml;
+        if (spark.__svg !== cells.sparkHtml) {
+            spark.innerHTML = cells.sparkHtml;
+            spark.__svg = cells.sparkHtml;
+        }
         var nextPriceCls = 'watchlist-stock-price ' + cells.cls;
         if (price.className !== nextPriceCls) price.className = nextPriceCls;
         if (price.textContent !== cells.displayPrice) price.textContent = cells.displayPrice;
@@ -472,14 +470,13 @@
     }
 
     function renderWatchSparklineCell(code, cls, quoteFresh) {
-        if (quoteFresh === false) {
-            return '<div class="watchlist-stock-sparkline ' + cls + '" data-watch-spark="' + utils.escapeHtml(code) + '"></div>';
-        }
         var cached = watchSparkCache[code];
-        var svg = cached && Array.isArray(cached.points)
-            ? renderWatchSparkline(cached.points, cls, cached.preClose)
-            : '';
-        return '<div class="watchlist-stock-sparkline ' + cls + '" data-watch-spark="' + utils.escapeHtml(code) + '">' + svg + '</div>';
+        if (!quoteFresh || !cached || !cached.points.length) return '';
+        if (cached.cls !== cls) {
+            cached.svg = renderWatchSparkline(cached.points, cls, cached.preClose);
+            cached.cls = cls;
+        }
+        return cached.svg;
     }
 
     var sparkQueue = [];
@@ -541,7 +538,6 @@
         cleanCodes.forEach(function (code) {
             var cached = watchSparkCache[code];
             if (cached && Date.now() - cached.ts < WATCH_SPARK_TTL_MS) {
-                updateWatchSparklineDom(code);
                 return;
             }
             var cell = document.querySelector('.watchlist-stock-sparkline[data-watch-spark="' + code + '"]');
@@ -556,8 +552,8 @@
         var pct = item ? Number(item.getAttribute('data-pct')) : 0;
         var cls = pct > 0 ? 'positive' : pct < 0 ? 'negative' : 'neutral';
         cell.className = 'watchlist-stock-sparkline ' + cls;
-        var cached = watchSparkCache[code] || {};
-        cell.innerHTML = renderWatchSparkline(cached.points || [], cls, cached.preClose);
+        var svg = renderWatchSparklineCell(code, cls, !!state.watchQuoteFreshCodes[code]);
+        if (cell.__svg !== svg) { cell.innerHTML = svg; cell.__svg = svg; }
     }
 
     function renderWatchSparkline(points, cls, preClose) {
@@ -600,12 +596,13 @@
     }
 
     function renderCostCell(code, priceValue) {
+        return '<div class="watchlist-stock-cost">' + costContents(code, priceValue) + '</div>';
+    }
+
+    function costContents(code, priceValue) {
         var entry = state.watchlistCost[code];
         if (!entry || typeof entry.cost !== 'number' || !Number.isFinite(entry.cost)) {
-            return '<div class="watchlist-stock-cost">' +
-                '<div class="cost-value empty">--</div>' +
-                '<div class="cost-pnl">未设成本</div>' +
-                '</div>';
+            return '<div class="cost-value empty">--</div><div class="cost-pnl">未设成本</div>';
         }
         var cost = entry.cost;
         var shares = typeof entry.shares === 'number' && Number.isFinite(entry.shares) ? entry.shares : 0;
@@ -619,10 +616,8 @@
             : (pnl > 0 ? '+' : '') + pnl.toFixed(2);
         // 成本价统一显示 3 位小数（普通股票与 ETF 一致）
         var costText = cost.toFixed(3);
-        return '<div class="watchlist-stock-cost">' +
-            '<div class="cost-value">' + costText + '</div>' +
-            '<div class="cost-pnl ' + pnlCls + '">' + pnlText + '</div>' +
-            '</div>';
+        return '<div class="cost-value">' + costText + '</div>' +
+            '<div class="cost-pnl ' + pnlCls + '">' + pnlText + '</div>';
     }
 
     function saveWatchlistCost() {

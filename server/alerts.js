@@ -93,6 +93,7 @@ class PriceAlerts {
     this.getQuotes = getQuotes; // async (codes[]) => data map | null
     this.emit = emit || (() => {});
     this.timer = null;
+    this.busy = false;
   }
   doc(store) {
     const v = store.dataValue(KEY);
@@ -117,7 +118,7 @@ class PriceAlerts {
       if (op === 'list') {
         return { success: true, data: this._listView(this.doc(store)), meta: { stale: false, degraded: false } };
       }
-      const doc = this.doc(store);
+      const doc = structuredClone(this.doc(store));
       if (op === 'save') {
         const raw = String(query.rule || '');
         if (raw.length >= 8000) return { success: false, message: '提醒规则过大', errorCode: 'invalid_input', retryable: false };
@@ -162,23 +163,28 @@ class PriceAlerts {
     this.timer.unref?.();
   }
   async _tick() {
-    for (const { username, store } of this.stores.all()) {
-      try { await this._tickUser(username, store); } catch { /* 单个用户失败不影响其他用户 */ }
-    }
+    if (this.busy || !tradingWindow()) return;
+    this.busy = true;
+    try {
+      for (const { username, store } of this.stores.all()) {
+        try { await this._tickUser(username, store); } catch { /* 单个用户失败不影响其他用户 */ }
+      }
+    } finally { this.busy = false; }
   }
   async _tickUser(username, store) {
     let snapshot;
     try { snapshot = this.doc(store); } catch { return; }
-    const nowMs = Date.now();
+    const checkedAt = Date.now();
     const candidates = [];
     for (const rule of snapshot.rules) {
-      try { validateRule(rule); if (ruleActive(rule, nowMs)) candidates.push(rule.code); } catch { /* 跳过坏规则 */ }
+      try { validateRule(rule); if (ruleActive(rule, checkedAt)) candidates.push(rule.code); } catch { /* 跳过坏规则 */ }
     }
     if (!candidates.length || !tradingWindow()) return;
     const codes = [...new Set(candidates)];
     let quotes = null;
     try { quotes = await this.getQuotes(codes); } catch { quotes = null; }
     const now = new Date();
+    const nowMs = now.getTime();
     const today = todayStr();
     const hits = [];
     let dataUnavailable = false;

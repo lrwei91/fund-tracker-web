@@ -5,11 +5,7 @@
 // ================================================================
 
 (function () {
-    var storage = window.AppStorage || {
-        getItem: function (key) { return window.localStorage ? window.localStorage.getItem(key) : null; },
-        setItem: function (key, value) { if (window.localStorage) window.localStorage.setItem(key, value); },
-        removeItem: function (key) { if (window.localStorage) window.localStorage.removeItem(key); },
-    };
+    var storage = window.AppStorage;
     // ---------- 通用 keys ----------
     var SETTINGS_KEY = 'fund_tracker_settings';
     var ACTIVE_TAB_KEY = 'fund_tracker_active_main_tab';
@@ -191,7 +187,6 @@
         var rawAlertState = JSON.parse(storage.getItem(WATCH_ALERT_STATE_KEY) || '{}') || {};
         if (rawAlertState && rawAlertState.__v !== WATCH_ALERT_SCHEMA_VERSION) {
             watchAlertState = {};
-            try { storage.removeItem(WATCH_ALERT_STATE_KEY); } catch (e) {}
         } else {
             watchAlertState = rawAlertState;
         }

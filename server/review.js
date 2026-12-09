@@ -129,8 +129,9 @@ class MarketReview {
     const target = date && dates.includes(date) ? date : dates[dates.length - 1];
     const rec = this.archive.getDay(target);
     if (!rec) return null;
-    const history = dates.map((d) => {
-      const r = this.archive.getDay(d);
+    const asOfDates = dates.filter((d) => d <= target);
+    const history = asOfDates.map((d) => {
+      const r = d === target ? rec : this.archive.getDayInfo(d);
       return r ? { date: d, ...r.summary } : null;
     }).filter(Boolean);
     const percentiles = {};
@@ -162,10 +163,10 @@ class MarketReview {
       earlySealRate: round((zt.filter((s) => s.firstSeal && s.firstSeal < '10:00:00').length / zt.length) * 100, 1),
     } : null;
     // 题材轮动：近 5 个存档日、按涨停池行业聚合。
-    const last5 = dates.slice(-5);
+    const last5 = asOfDates.slice(-5);
     const themeMap = new Map();
     for (const d of last5) {
-      const r = this.archive.getDay(d);
+      const r = d === target ? rec : this.archive.getDay(d);
       if (!r) continue;
       const counts = new Map();
       for (const s of r.pools.zt || []) {

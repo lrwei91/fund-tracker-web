@@ -174,6 +174,7 @@ class IndustryNews {
         items.push(it);
       }
       items.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')));
+      if (!status.some((source) => source.ok)) throw new Error('所有资讯源抓取失败，已保留原有快照');
       const record = { fetchedAt: new Date().toISOString(), items, sourceStatus: status };
       this._writeJson('items.json', record);
       this.itemsCache = record;
@@ -268,7 +269,7 @@ class IndustryNews {
   /* ------------------------------------------------------------------ 调度 */
 
   async _autoRun() {
-    try { await this.refreshItems(); } catch (e) { console.warn('[industry-news] 自动抓取失败：', e.message); }
+    try { await this.refreshItems(); } catch (e) { console.warn('[industry-news] 自动抓取失败：', e.message); return; }
     // 提炼默认改由外部（Muse）生成并落盘（server/gen-external.js），服务端不再自动调用
     // 配置的模型服务；如需恢复服务端自动提炼，设环境变量 STOCKWEB_AI_AUTO=1 后重启。
     if (process.env.STOCKWEB_AI_AUTO !== '1') return;

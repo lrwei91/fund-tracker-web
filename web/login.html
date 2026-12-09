@@ -76,7 +76,11 @@
       body: JSON.stringify({ username: username.value.trim() }),
     }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
       .then(function (result) {
-        if (result.ok) { location.replace('/index.html'); return; }
+        if (result.ok) {
+          try { localStorage.setItem('ft:session-change', String(Date.now())); } catch (_) {}
+          location.replace('/index.html');
+          return;
+        }
         error.textContent = result.data.message || '进入失败';
         submit.disabled = false;
       })

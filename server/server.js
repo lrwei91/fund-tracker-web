@@ -7,7 +7,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const zlib = require('zlib');
+const { encodedFile, encodingFor } = require('./static-assets');
 const { UserStores } = require('./store');
 const { Auth } = require('./auth');
 
@@ -21,11 +21,11 @@ const stores = new UserStores(DATA_DIR, () => auth.usernames());
 const storeFor = (username) => stores.get(username);
 
 // ---- SSE 事件总线（替代 Tauri 事件）----
-const sseClients = new Map(); // res -> username
+const sseClients = new Map(); // res -> { username, binding }
 function emit(username, event, payload) {
   const frame = `event: ${event}\ndata: ${JSON.stringify(payload ?? {})}\n\n`;
-  for (const [res, user] of sseClients) {
-    if (user !== username) continue;
+  for (const [res, client] of sseClients) {
+    if (client.username !== username) continue;
     try {
       // 慢客户端写缓冲超限则断开，防止事件帧在内存里无限堆积。
       if (res.writableLength > 4 * 1024 * 1024) { res.destroy(); sseClients.delete(res); continue; }
@@ -124,16 +124,17 @@ const FRESH_TTL = {
   '/opportunity-radar': 90,
 };
 const endpointCache = new Map();
+const radarInflight = new Map();
 function stableQueryKey(routePath, query) {
   const entries = Object.entries(query || {}).sort(([a], [b]) => (a < b ? -1 : 1));
-  return `${routePath}|${entries.map(([k, v]) => `${k}=${v}`).join('&')}`;
+  return JSON.stringify([routePath, entries]);
 }
 // 缓存/响应统一用序列化后的字符串体：每请求只 stringify 一次（原来成功路径
 // clone→parse→再 stringify，radar 级响应可达数百 KB）。
 function rebindTraceId(body) {
   return body.replace(/"traceId":"[^"]*"/, `"traceId":"${crypto.randomUUID()}"`);
 }
-async function dispatchData(routePath, query, username) {
+async function dispatchData(routePath, query, username, cacheMode) {
   // market-data 仅 breadth / sector-panorama 允许 stale 回放（指数等实时类不回放）。
   let staleFor = STALE_FOR[routePath] || 0;
   if (routePath === '/market-data') {
@@ -143,10 +144,22 @@ async function dispatchData(routePath, query, username) {
   const key = staleFor > 0 || freshTtl > 0 ? stableQueryKey(routePath, query) : null;
   if (key) {
     const cached = endpointCache.get(key);
-    if (cached && cached.body && cached.success && freshTtl > 0 && (Date.now() - cached.at) / 1000 <= freshTtl) {
+    if (cacheMode !== 'bypass_fresh' && cached && cached.body && cached.success && freshTtl > 0 && (Date.now() - cached.at) / 1000 <= freshTtl) {
       return rebindTraceId(cached.body);
     }
   }
+  if (routePath === '/opportunity-radar') {
+    const inflightKey = (cacheMode === 'bypass_fresh' ? 'refresh:' : 'normal:') + key;
+    const active = radarInflight.get(inflightKey);
+    if (active) return rebindTraceId(await active);
+    const work = dispatchUncached(routePath, query, username, key, staleFor);
+    radarInflight.set(inflightKey, work);
+    try { return await work; } finally { radarInflight.delete(inflightKey); }
+  }
+  return dispatchUncached(routePath, query, username, key, staleFor);
+}
+
+async function dispatchUncached(routePath, query, username, key, staleFor) {
   let result;
   if (routePath === '/price-alerts') result = alerts.handle(query, username);
   else if (routePath === '/stock-ai-research') result = await ai.handle(query, username);
@@ -158,8 +171,11 @@ async function dispatchData(routePath, query, username) {
   result = finalize(result);
   if (key) {
     if (result.success) {
-      if (endpointCache.size > 128) endpointCache.delete(endpointCache.keys().next().value);
-      endpointCache.set(key, { at: Date.now(), success: true, body: JSON.stringify(result) });
+      const body = JSON.stringify({ traceId: result.traceId, ...result });
+      endpointCache.delete(key);
+      if (endpointCache.size >= 128) endpointCache.delete(endpointCache.keys().next().value);
+      endpointCache.set(key, { at: Date.now(), success: true, body });
+      return body;
     } else {
       const cached = endpointCache.get(key);
       if (cached && cached.body && cached.success && staleFor > 0 && (Date.now() - cached.at) / 1000 <= staleFor) {
@@ -192,6 +208,17 @@ function parseCookies(req) {
   return out;
 }
 function sessionUser(req) { return auth.sessionUser(parseCookies(req).ft_session); }
+// 这是页面的会话标记，不能用于登录。SSE URL 不携带用户名或会话 cookie。
+function sessionBinding(token) {
+  return crypto.createHash('sha256').update(token).digest('base64url');
+}
+function closeEventStreams(token) {
+  if (!token) return;
+  const binding = sessionBinding(token);
+  for (const [res, client] of sseClients) {
+    if (client.binding === binding) { sseClients.delete(res); res.end(); }
+  }
+}
 function isAuthed(req) { return sessionUser(req) !== null; }
 function sessionCookie(req, token) {
   const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
@@ -227,49 +254,39 @@ const IMMUTABLE_EXT = new Set(['.png', '.jpg', '.svg', '.ico', '.woff2', '.woff'
 //   文本类（html/js/css）：no-cache + ETag → 未变时 304 空体，刷新页面不再重复下载 680KB 资源；
 //   图片字体：max-age=86400，一天内强缓存。
 // 文本响应 >1KB 时按 Accept-Encoding 做 br/gzip 压缩，styles.css 等传输体积约降 70-80%。
-function serveStatic(req, res, urlPath) {
+async function serveStatic(req, res, urlPath) {
   let rel = urlPath;
   try { rel = decodeURIComponent(urlPath); } catch { /* 畸形 % 序列按原样处理 */ }
   if (rel === '/' || rel === '') rel = '/index.html';
   if ((rel === '/index.html') && !isAuthed(req)) rel = '/login.html';
   const file = path.normalize(path.join(WEB_DIR, rel));
   if (!file.startsWith(WEB_DIR + path.sep)) { res.writeHead(403); res.end('forbidden'); return; }
-  fs.stat(file, (statErr, stat) => {
-    if (statErr || !stat.isFile()) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
-    const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  try {
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile()) throw new Error('not a file');
+    const etag = `W/"${stat.ino.toString(16)}-${stat.size.toString(16)}-${stat.mtimeMs.toString(16)}-${stat.ctimeMs.toString(16)}"`;
     const ext = path.extname(file);
-    const cacheControl = IMMUTABLE_EXT.has(ext) ? 'public, max-age=86400' : 'no-cache';
-    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': cacheControl }); res.end(); return; }
-    fs.readFile(file, (err, data) => {
-      if (err) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
-      const type = MIME[ext] || 'application/octet-stream';
-      const headers = { 'content-type': type, etag, 'cache-control': cacheControl };
-      const accept = String(req.headers['accept-encoding'] || '');
-      const compressible = /^(text\/|application\/(json|javascript))/.test(type) || ext === '.svg';
-      const useBr = compressible && data.length > 1024 && accept.includes('br');
-      const useGzip = compressible && data.length > 1024 && !useBr && accept.includes('gzip');
-      if (!useBr && !useGzip) {
-        headers['content-length'] = data.length;
-        res.writeHead(200, headers);
-        res.end(data);
-        return;
-      }
-      const finish = (compErr, out) => {
-        if (compErr) {
-          headers['content-length'] = data.length;
-          res.writeHead(200, headers);
-          res.end(data);
-          return;
-        }
-        headers['content-encoding'] = useBr ? 'br' : 'gzip';
-        headers['content-length'] = out.length;
-        res.writeHead(200, headers);
-        res.end(out);
-      };
-      if (useBr) zlib.brotliCompress(data, { level: 5 }, finish);
-      else zlib.gzip(data, { level: 6 }, finish);
-    });
-  });
+    const type = MIME[ext] || 'application/octet-stream';
+    const headers = {
+      etag, 'content-type': type, vary: 'Accept-Encoding',
+      'cache-control': IMMUTABLE_EXT.has(ext) ? 'public, max-age=86400' : 'no-cache',
+    };
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    const compressible = /^(text\/|application\/(json|javascript))/.test(type) || ext === '.svg';
+    const encoding = compressible && stat.size > 1024 ? encodingFor(req.headers['accept-encoding']) : '';
+    const asset = encoding ? await encodedFile(file, etag, encoding) : { data: await fs.promises.readFile(file) };
+    if (asset.encoding) headers['content-encoding'] = asset.encoding;
+    headers['content-length'] = asset.data.length;
+    res.writeHead(200, headers);
+    res.end(asset.data);
+  } catch {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -278,6 +295,16 @@ const server = http.createServer(async (req, res) => {
     const p = url.pathname;
     if (p === '/health') { sendJson(res, 200, { ok: true, dataReady: !!dataRoutes }); return; }
 
+    // 仅为本页绑定账户。用户名是路由前置条件，鉴权始终由 HttpOnly 会话决定。
+    if (p === '/api/account-context.js' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store',
+        'cross-origin-resource-policy': 'same-origin', 'x-content-type-options': 'nosniff' });
+      const token = parseCookies(req).ft_session;
+      const username = auth.sessionUser(token);
+      const context = username ? { username, binding: sessionBinding(token) } : null;
+      res.end('window.FundAccountContext = ' + JSON.stringify(context) + ';');
+      return;
+    }
     if (p === '/api/auth/status') {
       const username = sessionUser(req);
       sendJson(res, 200, { setup: auth.isSetup(), authed: username !== null, username });
@@ -287,13 +314,26 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       try {
         const token = auth.login(String(body.username || ''));
+        closeEventStreams(parseCookies(req).ft_session);
         res.setHeader('set-cookie', sessionCookie(req, token));
         sendJson(res, 200, { ok: true, username: String(body.username || '').trim() });
       } catch (e) { sendJson(res, 401, { ok: false, message: e.message }); }
       return;
     }
+    const token = p.startsWith('/api/') ? parseCookies(req).ft_session : null;
+    const username = token ? auth.sessionUser(token) : null;
+    if (username) {
+      const expected = req.headers['x-ft-account'] ?? (p === '/api/events' ? url.searchParams.get('account') : null);
+      const browser = req.headers['sec-fetch-site'] || req.headers.origin;
+      // 兼容无来源标识的服务端调用；旧网页不能用新 cookie 读取或回填配置。
+      if (expected != null ? expected !== sessionBinding(token) : browser) {
+        sendJson(res, 409, { success: false, errorCode: 'account_changed', message: '账户已切换，请重新加载页面' });
+        return;
+      }
+    }
     if (p === '/api/auth/logout' && req.method === 'POST') {
-      auth.logout(parseCookies(req).ft_session);
+      auth.logout(token);
+      closeEventStreams(token);
       res.setHeader('set-cookie', 'ft_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax');
       sendJson(res, 200, { ok: true });
       return;
@@ -301,7 +341,6 @@ const server = http.createServer(async (req, res) => {
 
     if (p.startsWith('/api/')) {
       if (!auth.isSetup()) { sendJson(res, 401, { success: false, message: '系统尚未开通任何用户', errorCode: 'unauthorized', retryable: false }); return; }
-      const username = sessionUser(req);
       if (!username) { sendJson(res, 401, { success: false, message: '未登录', errorCode: 'unauthorized', retryable: false }); return; }
       if (p === '/api/fetch' && req.method === 'POST') {
         let body;
@@ -311,7 +350,7 @@ const server = http.createServer(async (req, res) => {
         const query = {};
         for (const [k, v] of Object.entries(body.query || {})) query[k] = String(v ?? '');
         // dispatchData 已返回序列化好的 JSON 字符串，直接落响应，避免二次 stringify。
-        const bodyStr = await dispatchData(routePath, query, username);
+        const bodyStr = await dispatchData(routePath, query, username, body.options?.cacheMode);
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
         res.end(bodyStr);
         return;
@@ -333,7 +372,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/events' && req.method === 'GET') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
         res.write(': connected\n\n');
-        sseClients.set(res, username);
+        sseClients.set(res, { username, binding: sessionBinding(token) });
         const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 25000);
         req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
         return;
@@ -341,7 +380,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { success: false, message: '接口不存在', errorCode: 'invalid_input', retryable: false });
       return;
     }
-    serveStatic(req, res, p);
+    await serveStatic(req, res, p);
   } catch (e) {
     try { sendJson(res, 500, { success: false, message: e.message || '服务异常', errorCode: 'upstream_error', retryable: true }); } catch { /* ignore */ }
   }

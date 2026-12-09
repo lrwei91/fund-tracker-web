@@ -22,14 +22,13 @@
     }
 
     function sanitizeCodes(codes) {
-        return Array.isArray(codes)
-            ? codes.map(function (item) {
-                if (item && typeof item === 'object') return item.code || item.id || '';
-                return item;
-            }).map(function (code) {
-                return String(code || '').trim();
-            }).filter(function (code, index, arr) { return /^\d{6}$/.test(code) && arr.indexOf(code) === index; })
-            : [];
+        var seen = new Set();
+        (Array.isArray(codes) ? codes : []).forEach(function (item) {
+            var raw = item && typeof item === 'object' ? item.code || item.id : item;
+            var code = String(raw || '').trim();
+            if (/^\d{6}$/.test(code)) seen.add(code);
+        });
+        return Array.from(seen);
     }
 
     // 纯数值解析,null/''/undefined/NaN -> null(被 stock-detail 的 format* 广泛复用)

@@ -10,6 +10,8 @@
     <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg">
     <link rel="apple-touch-icon" href="assets/app-icon-180.png">
     <link rel="manifest" href="manifest.json">
+    <script src="/api/account-context.js"></script>
+    <script src="web-shell.js"></script>
     <script src="theme.js"></script>
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="workbench.css">
@@ -576,7 +578,6 @@
 <div class="modal-overlay" id="stock-fund-overlay" hidden></div>
 
 <!-- Modules 加载顺序:utils → state → cache → render-* / watchlist 子模块 → app.js 入口 -->
-<script src="web-shell.js"></script>
 <script src="config-schema.js"></script>
 <script src="modules/storage.js"></script>
 <script src="modules/utils.js"></script>

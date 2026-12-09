@@ -126,12 +126,12 @@
     /* ---------------- 2) 个股详情多标签 ---------------- */
     var TABS_KEY = 'ft_detail_tabs';
     var detailTabs = [];
-    try { detailTabs = JSON.parse(localStorage.getItem(TABS_KEY) || '[]'); } catch (e) { detailTabs = []; }
+    try { detailTabs = JSON.parse(window.AppStorage.getItem(TABS_KEY) || '[]'); } catch (e) { detailTabs = []; }
     if (!Array.isArray(detailTabs)) detailTabs = [];
     var activeDetailCode = null;
     var tabStrip = null;
     function saveTabs() {
-        try { localStorage.setItem(TABS_KEY, JSON.stringify(detailTabs.slice(0, 10))); } catch (e) { /* ignore */ }
+        try { window.AppStorage.setItem(TABS_KEY, JSON.stringify(detailTabs.slice(0, 10))); } catch (e) { /* ignore */ }
     }
     function renderTabs() {
         if (!tabStrip) return;
@@ -195,9 +195,9 @@
     var PREF_KEY = 'ft_indicator_prefs';
     var METRIC_LABELS = ['收盘', 'MA20', 'MA50', 'RSI14', '52周位置', '21日', '获利盘', '平均成本', '支撑', '压力'];
     var hiddenMetrics = new Set();
-    try { (JSON.parse(localStorage.getItem(PREF_KEY) || '[]') || []).forEach(function (x) { hiddenMetrics.add(x); }); } catch (e) { /* ignore */ }
+    try { (JSON.parse(window.AppStorage.getItem(PREF_KEY) || '[]') || []).forEach(function (x) { hiddenMetrics.add(x); }); } catch (e) { /* ignore */ }
     function savePrefs() {
-        try { localStorage.setItem(PREF_KEY, JSON.stringify(Array.from(hiddenMetrics))); } catch (e) { /* ignore */ }
+        try { window.AppStorage.setItem(PREF_KEY, JSON.stringify(Array.from(hiddenMetrics))); } catch (e) { /* ignore */ }
     }
     function applyMetricPrefs(root) {
         var scope = root || document;
