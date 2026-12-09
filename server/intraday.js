@@ -472,9 +472,16 @@ class IntradayService {
       const stored = this._readJson(sectorFile, null);
       const out = stored && stored.date === today ? stored : { date: today };
       let touched = false;
+      // 口径守卫（2026-12-01）：marketData 主源东方财富失败时回退新浪（申万 sw2_ 口径），
+      // 两套口径交替写同一文件会让下游板块排名失效。落盘只收东财 BK 口径，
+      // 回退结果按取数失败处理、保留上一节（与 catch 口径一致）。
+      const bkOnly = (s) => {
+        const rows = [...(Array.isArray(s.inflow) ? s.inflow : []), ...(Array.isArray(s.outflow) ? s.outflow : [])];
+        return rows.length > 0 && rows.every((r) => typeof r.code === 'string' && r.code.startsWith('BK'));
+      };
       try {
         const s = await this.internals.marketData('sector', 'industry', 'today');
-        if (s && Array.isArray(s.inflow)) {
+        if (s && Array.isArray(s.inflow) && bkOnly(s)) {
           out.industry = { fetchedAt: updatedAt, boardType: 'industry', period: 'today', inflow: s.inflow, outflow: s.outflow || [] };
           touched = true;
         }
@@ -482,7 +489,7 @@ class IntradayService {
       if (this.liveRound % 2 === 1) {
         try {
           const s = await this.internals.marketData('sector', 'concept', 'today');
-          if (s && Array.isArray(s.inflow)) {
+          if (s && Array.isArray(s.inflow) && bkOnly(s)) {
             out.concept = { fetchedAt: updatedAt, boardType: 'concept', period: 'today', inflow: s.inflow, outflow: s.outflow || [] };
             touched = true;
           }

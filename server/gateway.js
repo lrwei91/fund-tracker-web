@@ -331,7 +331,11 @@ function createGateway(options) {
           if (wait > 0) await sleep(wait);
         }
       }
-      const attempts = provider === 'eastmoney' && spec.body == null ? 3 : 1;
+      // 东财无 body 请求的重试退避（2026-12-03 用户批准）：push2 集群会间歇性整段
+      // RST 本机出口、坏窗口持续数分钟，原 300ms 起步的短退避只会连撞；拉长为
+      // 2s/5s/10s 递增（共 4 次尝试），提高坏窗口内单轮取数成功率。
+      const EM_RETRY_DELAYS_MS = [2000, 5000, 10000];
+      const attempts = provider === 'eastmoney' && spec.body == null ? EM_RETRY_DELAYS_MS.length + 1 : 1;
       let last = new GatewayError('请求失败');
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
@@ -360,7 +364,9 @@ function createGateway(options) {
           last = wrapTransportError(error);
         }
         if (attempt + 1 < attempts) {
-          await sleep(300 * 2 ** attempt + Math.floor(Math.random() * 100));
+          await sleep(provider === 'eastmoney' && spec.body == null
+            ? EM_RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * 200)
+            : 300 * 2 ** attempt + Math.floor(Math.random() * 100));
         }
       }
       if (sharedCircuit && circuit) {
