@@ -367,7 +367,7 @@ function createDataRoutes(gw) {
 
   /* ---------------------------------------------------------------- /hot-rank */
 
-  async function hotRankEnv(query) {
+  async function hotRankEnv(query, fastFallback = false) {
     const source = q(query, 'source') === '' ? 'ths' : q(query, 'source');
     if (source === 'ths') {
       const period = q(query, 'period') === '' ? 'hour' : q(query, 'period');
@@ -437,7 +437,7 @@ function createDataRoutes(gw) {
     let diff;
     let quoteFallback = false;
     try {
-      const lookup = await gwJson({ url, em: true });
+      const lookup = await gwJson({ url, em: true, fastFallback });
       diff = lookup?.data?.diff;
     } catch (error) {
       // 排名仍来自东财。仅补齐名称和行情，保留原始顺序、名次与变动值。
@@ -1513,7 +1513,7 @@ function createDataRoutes(gw) {
     return names;
   }
 
-  async function fundFlowEnv(query, includeNames = true) {
+  async function fundFlowEnv(query, { includeNames = true, fastFallback = false } = {}) {
     const codes = q(query, 'codes')
       .split(',')
       .map((c) => c.trim())
@@ -1552,6 +1552,7 @@ function createDataRoutes(gw) {
           em: true,
           headers: { referer: 'https://quote.eastmoney.com/' },
           cacheTtl: 600,
+          fastFallback,
         });
         const klines =
           v && v.data && Array.isArray(v.data.klines) ? v.data.klines : [];
@@ -2175,7 +2176,7 @@ function createDataRoutes(gw) {
     throw new Error('无效的板块资金周期');
   }
 
-  async function sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, inflowSide) {
+  async function sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, inflowSide, fastFallback) {
     const fieldsSet = ['f12', 'f14', changeField, mainField, mainPctField];
     if (leaderField !== null) fieldsSet.push(leaderField);
     const fields = [...new Set(fieldsSet)].sort().join('%2C');
@@ -2185,6 +2186,7 @@ function createDataRoutes(gw) {
       em: true,
       headers: { referer: 'https://quote.eastmoney.com/center/boardlist.html' },
       timeout: 15,
+      fastFallback,
     });
     const diff = v && v.data ? v.data.diff : undefined;
     if (diff === undefined || diff === null) throw new Error('东方财富板块资金为空');
@@ -2210,12 +2212,12 @@ function createDataRoutes(gw) {
     return out;
   }
 
-  async function sectorEm(boardType, period) {
+  async function sectorEm(boardType, period, fastFallback) {
     const [fs, , board] = boardSpec(boardType);
     const [mainField, mainPctField, changeField, leaderField, per] = periodSpec(period);
     const [inflow, outflow] = await Promise.all([
-      sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, true),
-      sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, false),
+      sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, true, fastFallback),
+      sectorSideEm(fs, mainField, mainPctField, changeField, leaderField, false, fastFallback),
     ]);
     return { boardType: board, period: per, inflow, outflow };
   }
@@ -2268,9 +2270,9 @@ function createDataRoutes(gw) {
     return { boardType: board, period: per, inflow, outflow };
   }
 
-  async function sectorEnv(boardType, period, message) {
+  async function sectorEnv(boardType, period, message, fastFallback = false) {
     try {
-      const data = await sectorEm(boardType, period);
+      const data = await sectorEm(boardType, period, fastFallback);
       return okExtra(data, {
         meta: {
           degraded: false,
@@ -3705,13 +3707,13 @@ function createDataRoutes(gw) {
     const [ths, em, zt, yzt, zb, dt, dragon, sector, monitorResult, anomalyResult] =
       await Promise.all([
         hotRankEnv({ source: 'ths', limit: '24' }),
-        hotRankEnv({ source: 'em', limit: '18' }),
+        hotRankEnv({ source: 'em', limit: '18' }, true),
         limitUpEnv({ type: 'zt', limit: '40' }),
         limitUpEnv({ type: 'yzt', limit: '30' }),
         limitUpEnv({ type: 'zb', limit: '24' }),
         limitUpEnv({ type: 'dt', limit: '20' }),
         dragonTigerEnv({}),
-        marketDataEnv({ type: 'sector' }),
+        sectorEnv('industry', 'today', '真实行情接口不可用', true),
         loadStockMonitor().then(
           (value) => ({ ok: true, value }),
           (error) => ({ ok: false, error }),
@@ -3901,7 +3903,7 @@ function createDataRoutes(gw) {
     // 候选确定后，行情、资金、个股 K 线和新闻互不依赖，仍由网关控制各源并发。
     const [quotes, flows, details] = await Promise.all([
       codesJoined ? stockEnv({ codes: codesJoined }).catch(() => null) : null,
-      codesJoined ? fundFlowEnv({ codes: codesJoined, days: '60' }, false).catch(() => null) : null,
+      codesJoined ? fundFlowEnv({ codes: codesJoined, days: '60' }, { includeNames: false, fastFallback: true }).catch(() => null) : null,
       Promise.all(pool.map(({ code }) => Promise.all([
         stockKlineEnv({ code }),
         stockNewsEnv({ code, limit: '4' }),
@@ -4112,16 +4114,18 @@ function createDataRoutes(gw) {
         meta: {
           generatedAt: nowIso(),
           stale: false,
-          degraded: Object.values(sourceStatus).some((value) => value !== true),
+          degraded: Boolean(em?.meta?.degraded || sector?.meta?.degraded || flows?.meta?.degraded ||
+            scored.some(item => item.missingSources.length) || Object.values(sourceStatus).some(ok => !ok)),
           sources: {
             hotRankThs: statusEntry(ths && ths.success === true),
-            hotRankEm: statusEntry(em && em.success === true),
+            hotRankEm: { ...statusEntry(em?.success), quotes: em?.meta?.sources?.quotes?.actual || (em?.success ? 'eastmoney' : null) },
             limitUpZt: statusEntry(zt && zt.success === true),
             limitUpYzt: statusEntry(yzt && yzt.success === true),
             limitUpZb: statusEntry(zb && zb.success === true),
             limitUpDt: statusEntry(dt && dt.success === true),
             dragonTiger: statusEntry(dragon && dragon.success === true),
-            sector: statusEntry(sector && sector.success === true),
+            sector: { ...statusEntry(sector?.success), actual: sector?.meta?.sources?.sector?.actual || null },
+            fundFlow: flows?.meta?.sources?.fundFlow || { actual: null },
             stockMonitor: statusEntry(monitorResult.ok),
             priceAnomaly: statusEntry(anomalyResult.ok),
           },

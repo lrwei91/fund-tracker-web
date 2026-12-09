@@ -229,3 +229,28 @@ test('雷达强刷等待期间显示带时间的旧结果，新结果就绪后�
   assert.match(time.textContent, /更新.*10:01:00/);
   assert.doesNotMatch(time.textContent, /缓存/);
 });
+
+test('雷达切换备用源不会等待常规请求的长重试，成功响应仍共享缓存', async (t) => {
+  let finish;
+  let calls = 0;
+  t.mock.method(global, 'fetch', async () => {
+    calls++;
+    await new Promise(resolve => { finish = resolve; });
+    return Response.json({ value: 1 });
+  });
+  const gateway = createGateway();
+  const url = 'https://push2.eastmoney.com/quote';
+  const normal = gateway.request({ url });
+  await new Promise(resolve => setImmediate(resolve));
+  const guard = setTimeout(() => finish(), 8000);
+  try {
+    await assert.rejects(gateway.request({ url, fastFallback: true }), /超时/);
+    assert.equal(calls, 1);
+  } finally {
+    clearTimeout(guard);
+    finish();
+  }
+  await normal;
+  assert.deepEqual((await gateway.request({ url, fastFallback: true })).data, { value: 1 });
+  assert.equal(calls, 1);
+});

@@ -26,6 +26,9 @@ async function main() {
   console.log(JSON.stringify({
     elapsedMs: Math.round(performance.now() - started),
     success: result.success, candidates: result.data?.items?.length ?? 0,
+    fullCoverage: result.data?.items?.filter(item => item.coverage === 100).length ?? 0,
+    providers: { quotes: result.meta?.sources?.hotRankEm?.quotes, sector: result.meta?.sources?.sector?.actual,
+      fundFlow: result.meta?.sources?.fundFlow?.actual },
     degraded: result.meta?.degraded, sources: result.data?.sourceStatus,
     hosts: [...hosts.values()].sort((a, b) => a.lastCompletionMs - b.lastCompletionMs),
   }, null, 2));

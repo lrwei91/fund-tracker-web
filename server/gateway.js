@@ -11,6 +11,7 @@
 //     cacheTtl?,                 // 秒，默认 5（em 时 10）；0 = 不写缓存（仍可读已有缓存，与 Rust 一致）
 //     timeout?,                  // 秒，默认 10（每次尝试单独计时）
 //     independentCircuit?,       // true 时不参与东财共享熔断（仍占信号量、仍受东财间隔与重试约束）
+//     fastFallback?,             // 有实时备用源时，主源入队起限时 4 秒，网络限时 2 秒，只尝试一次
 //     responseType?,             // 'json'（默认） | 'text' | 'gbk'
 //     allowHost?,                // 显式放行的 host（可含回环/自定义端口）；此类请求不跟随重定向
 //   }
@@ -19,14 +20,14 @@
 //   .message（HTTP 错误固定为 "HTTP {status}"，与 Rust ApiError::with_status 一致）。
 //
 // 已实现策略（规格 §21）：host 白名单 28 个；provider 信号量 东财1/腾讯4/DeepQ2/其他3；
-// 东财同 host 请求起点间隔 ≥1000+随机0–300ms；东财无 body 请求重试共 3 次（仅 429/5xx/网络错，
-// 退避 300ms×2^n+随机0–100ms）；东财按 host 熔断（403 直接记 3 次，失败 ≥3 熔断 300s，半开单探测）；
+// 东财同 host 请求起点间隔 ≥1000+随机0–300ms；常规东财 GET 在 429/5xx/网络错误时最多重试 3 次（2/5/10 秒退避）；东财按 host 熔断（403 直接记 3 次，失败 ≥3 熔断 300s，半开单探测）；
 // raw 缓存按方法/URL/body/请求头/放行策略隔离、上限 256 条/8MiB；在途请求合并；响应体上限 4MiB；固定 UA + 默认 Referer。
 // 与 Rust 的已知差异：重定向跟随用 fetch 默认策略，未逐跳复检白名单（allowHost 请求不跟随，与凭据 client 一致）。
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36';
 const DEFAULT_REFERER = 'https://finance.eastmoney.com/';
+const { setTimeout: delay } = require('node:timers/promises');
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_RAW_CACHE_ENTRIES = 256;
 const MAX_RAW_CACHE_BYTES = 8 * 1024 * 1024;
@@ -114,9 +115,22 @@ class Semaphore {
     this.active = 0;
     this.queue = [];
   }
-  async acquire() {
+  async acquire(signal) {
+    signal?.throwIfAborted();
     if (this.active < this.limit) { this.active += 1; return; }
-    await new Promise((resolve) => this.queue.push(resolve));
+    if (!signal) return new Promise((resolve) => this.queue.push(resolve));
+    await new Promise((resolve, reject) => {
+      const grant = () => {
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      };
+      const cancel = () => {
+        this.queue.splice(this.queue.indexOf(grant), 1);
+        reject(new GatewayError('备用源切换等待超时'));
+      };
+      this.queue.push(grant);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
   }
   release() {
     const next = this.queue.shift();
@@ -247,7 +261,7 @@ function createGateway(options) {
     }
   }
 
-  async function fetchOnce(spec) {
+  async function fetchOnce(spec, deadline) {
     const headers = {
       'user-agent': BROWSER_USER_AGENT,
       referer: DEFAULT_REFERER,
@@ -261,7 +275,7 @@ function createGateway(options) {
       method: spec.method,
       headers,
       redirect: spec.allowHost ? 'manual' : 'follow',
-      signal: AbortSignal.timeout((spec.timeout != null ? spec.timeout : 10) * 1000),
+      signal: deadline || AbortSignal.timeout((spec.timeout != null ? spec.timeout : 10) * 1000),
     };
     if (spec.body != null) init.body = spec.body;
     const response = await fetch(spec.url, init);
@@ -311,7 +325,10 @@ function createGateway(options) {
     const ttl = spec.cacheTtl != null ? spec.cacheTtl : spec.em ? 10 : 5;
     // 同 host 的请求排队等待间隔；等待和退避期间让其他 host 使用供应商的网络槽。
     const circuit = provider === 'eastmoney' ? circuitState(host) : null;
-    if (circuit) await circuit.slot.acquire();
+    // 给共享域名的三个并发查询留出正常的限速间隔，单次联网仍限 2 秒。
+    const deadlineMs = spec.fastFallback ? Date.now() + 4000 : 0;
+    const deadline = deadlineMs ? AbortSignal.timeout(4000) : undefined;
+    if (circuit) await circuit.slot.acquire(deadline);
     try {
       const sharedCircuit = provider === 'eastmoney' && !spec.independentCircuit;
       if (circuit) {
@@ -319,7 +336,7 @@ function createGateway(options) {
         if (sharedCircuit && circuit.until !== null && circuit.until > now) {
           throw new GatewayError('eastmoney 数据源熔断中');
         }
-        if (sharedCircuit && circuit.until !== null) {
+        if (sharedCircuit && circuit.until !== null && !deadline) {
           if (circuit.halfOpenProbe) {
             throw new GatewayError('eastmoney 数据源半开探测中');
           }
@@ -328,22 +345,25 @@ function createGateway(options) {
         if (circuit.lastStarted !== null) {
           const target = 1000 + Math.floor(Math.random() * 301);
           const wait = target - (Date.now() - circuit.lastStarted);
-          if (wait > 0) await sleep(wait);
+          if (wait > 0) await delay(wait, undefined, { signal: deadline });
         }
       }
       // 东财无 body 请求的重试退避（2026-12-03 用户批准）：push2 集群会间歇性整段
       // RST 本机出口、坏窗口持续数分钟，原 300ms 起步的短退避只会连撞；拉长为
       // 2s/5s/10s 递增（共 4 次尝试），提高坏窗口内单轮取数成功率。
       const EM_RETRY_DELAYS_MS = [2000, 5000, 10000];
-      const attempts = provider === 'eastmoney' && spec.body == null ? EM_RETRY_DELAYS_MS.length + 1 : 1;
+      const attempts = !deadline && provider === 'eastmoney' && spec.body == null ? EM_RETRY_DELAYS_MS.length + 1 : 1;
       let last = new GatewayError('请求失败');
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
-          await semaphore.acquire();
+          await semaphore.acquire(deadline);
           let result;
           try {
             if (circuit) circuit.lastStarted = Date.now();
-            result = await fetchOnce(spec);
+            const networkDeadline = deadline
+              ? AbortSignal.timeout(Math.max(1, Math.min(2000, deadlineMs - Date.now())))
+              : undefined;
+            result = await fetchOnce(spec, networkDeadline);
           } finally { semaphore.release(); }
           if (result.status >= 200 && result.status < 300) {
             if (result.tooBig) {
@@ -369,7 +389,7 @@ function createGateway(options) {
             : 300 * 2 ** attempt + Math.floor(Math.random() * 100));
         }
       }
-      if (sharedCircuit && circuit) {
+      if (sharedCircuit && circuit && (!deadline || last.status === 403)) {
         circuit.halfOpenProbe = false;
         if (last.status === 403) {
           circuit.failures = 3;
@@ -391,12 +411,14 @@ function createGateway(options) {
   async function bytes(spec, key) {
     const cached = readCache(key);
     if (cached !== null) return cached;
-    let work = inflight.get(key);
+    // 成功的原始响应可共用，等待策略不同的调用不能共用在途 Promise。
+    const workKey = spec.fastFallback ? 'fast:' + key : key;
+    let work = inflight.get(workKey);
     if (!work) {
       work = perform(spec, key);
-      inflight.set(key, work);
+      inflight.set(workKey, work);
       const cleanup = () => {
-        if (inflight.get(key) === work) inflight.delete(key);
+        if (inflight.get(workKey) === work) inflight.delete(workKey);
       };
       work.then(cleanup, cleanup);
     }
