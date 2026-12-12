@@ -150,7 +150,7 @@ bash deploy/deploy.sh
 
 systemd 单元（`deploy/stock-web.service`）以 `Restart=always` 常驻，工作目录 `/opt/stock-web/server`，`DATA_DIR=/opt/stock-web/data`。
 
-对外访问走 Cloudflare 隧道：在服务器 `/etc/atlas-mcp/cloudflared.yml` 增加 `stock.lrwei91.online -> http://127.0.0.1:18765` 后重启 `atlas-mcp-tunnel.service`。线上实例即 <https://stock.lrwei91.online>（输入用户名进入）。
+现网入口为 <https://stock.lrwei91.cn>。生产域名由当前火山云部署统一维护，不再使用旧 Cloudflare 隧道配置。
 
 ## 接口
 
